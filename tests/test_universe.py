@@ -1689,3 +1689,59 @@ def test_scan_row_basis_from_detail(fresh_db):
     assert universe.ScanRow("A", "US", "A Co", "Tech", 1.0, 2.0, 50, 50, 50, 1.0).basis is None
     assert universe._flags_from_detail(_json.dumps({"flags": ["x"], "basis": "ttm"})) == ("x",)
     assert universe._flags_basis_from_detail("[1, 2]") == ((), None)
+
+
+# ---------------- KRX 영업일 탐색: 일시 오류는 전날로 (2026-11 KR 갱신 5회 실패) ----------------
+
+
+def _krx_day_calls(monkeypatch, behavior):
+    """behavior: 호출 순번(0=오늘) → 반환값 또는 예외. 호출 기록을 돌려줌."""
+    calls = []
+
+    def fake_daily(market, bas_dd):
+        i = len(calls)
+        calls.append(bas_dd)
+        r = behavior(i)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    monkeypatch.setattr("src.data_fetcher.fetch_krx_daily", fake_daily)
+    return calls
+
+
+def test_krx_today_timeout_falls_back_to_previous_day(monkeypatch):
+    from src.exceptions import ApiTimeoutError
+
+    row = [{"ISU_CD": "005930"}]
+    calls = _krx_day_calls(monkeypatch, lambda i: ApiTimeoutError("KRX 타임아웃", source="KRX")
+                           if i == 0 else row)
+    bas_dd, data = universe._latest_kr_trading_day()
+    assert data == row and len(calls) == 2 and bas_dd == calls[1]
+
+
+def test_krx_timeout_then_holidays_still_found(monkeypatch):
+    """오늘 타임아웃 → 주말 빈 응답 2일 → 금요일 데이터 (월요일 아침 상황)."""
+    from src.exceptions import ApiConnectionError
+
+    row = [{"ISU_CD": "005930"}]
+    calls = _krx_day_calls(monkeypatch, lambda i: ApiConnectionError("연결 실패", source="KRX")
+                           if i == 0 else ([] if i < 3 else row))
+    bas_dd, data = universe._latest_kr_trading_day()
+    assert data == row and len(calls) == 4
+
+
+def test_krx_two_transient_failures_give_up(monkeypatch):
+    from src.exceptions import ApiTimeoutError
+
+    calls = _krx_day_calls(monkeypatch, lambda i: ApiTimeoutError("KRX 타임아웃", source="KRX"))
+    assert universe._latest_kr_trading_day() == (None, [])
+    assert len(calls) == universe.KRX_DAY_MAX_TRANSIENT_FAILS
+
+
+def test_krx_auth_error_stops_immediately(monkeypatch):
+    from src.exceptions import ApiAuthError
+
+    calls = _krx_day_calls(monkeypatch, lambda i: ApiAuthError("KRX 401", source="KRX"))
+    assert universe._latest_kr_trading_day() == (None, [])
+    assert len(calls) == 1

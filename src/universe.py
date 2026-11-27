@@ -37,6 +37,8 @@ from src.config import settings
 from src.exceptions import (
     ApiAuthError,
     ApiAuthorizationError,
+    ApiConnectionError,
+    ApiTimeoutError,
     DataFetchError,
     RateLimitError,
 )
@@ -66,6 +68,10 @@ RULE_VERSION = "v1"
 DISCOVER_CHUNK = 200                      # 발굴 upsert 배치 크기 (executescript 1회)
 ABORT_AFTER_RATE_LIMITS = 5               # 연속 429 N회면 보강 루프 중단
 KR_MIN_LIST_SIZE = 1500                   # KRX 일별 목록이 이보다 작으면 'not_listed' 판정 보류
+# 영업일 탐색 중 일시 오류(타임아웃·연결 실패)를 이 횟수까지는 '그 날짜만 실패' 로 보고 전날로 넘어간다.
+# 실사고(2026-11): 08:10 KST 실행 때 KRX 가 아직 없는 '오늘' 요청에 빈 응답 대신 타임아웃을 내서,
+# 한 번의 타임아웃으로 전날 조회도 없이 KR 가격 갱신 전체가 실패(11월 5회). 2회째면 진짜 장애로 본다.
+KRX_DAY_MAX_TRANSIENT_FAILS = 2
 # 재보강 누락 행 — 시장 기준일(보강 행 updated_at 날짜의 중앙값)보다 이만큼(일) 이상 뒤처진 행은
 # 후보(scan/pick_top)에서 뺀다 (RVQ-1). 주간 배치(토 10:00, --max-age 3)는 모든 행을 매주 다시
 # 점수화하므로, 정상 배치 안의 날짜 차이는 0~1일이고 '직전 배치에서 갱신 못 한 행' 은 정확히 7일
@@ -451,6 +457,8 @@ def _discover_us(conn, market_cap_floor: float) -> int:
 def _latest_kr_trading_day() -> tuple[str | None, list[dict]]:
     """오늘(KST)부터 거슬러 올라가며 KRX 데이터가 있는 영업일 찾기 (최대 10일).
 
+    타임아웃·연결 실패는 KRX_DAY_MAX_TRANSIENT_FAILS 회 전까지 그 날짜만 건너뛴다 (그 외 오류는 즉시 중단).
+
     Returns (basDd, KOSPI 일별데이터) — 못 찾으면 (None, []).
     """
     from datetime import datetime as _dt
@@ -459,11 +467,21 @@ def _latest_kr_trading_day() -> tuple[str | None, list[dict]]:
     from src.data_fetcher import fetch_krx_daily
 
     now = _dt.now(ZoneInfo("Asia/Seoul"))
+    transient_fails = 0
     for back in range(10):
         bas_dd = (now - timedelta(days=back)).strftime("%Y%m%d")
         try:
             data = fetch_krx_daily("KOSPI", bas_dd)
+        except (ApiTimeoutError, ApiConnectionError) as e:
+            transient_fails += 1
+            if transient_fails >= KRX_DAY_MAX_TRANSIENT_FAILS:
+                logger.warning("KRX 일별 조회 실패 (%s) — %s · 일시 오류 %d회 — 장애로 보고 중단",
+                               bas_dd, e, transient_fails)
+                return None, []
+            logger.warning("KRX 일별 조회 실패 (%s) — %s · 전날로 넘어감", bas_dd, e)
+            continue
         except DataFetchError as e:
+            # 인증·권한·파싱 등 — 날짜를 바꿔도 같으므로 즉시 중단
             logger.warning("KRX 일별 조회 실패 (%s) — %s", bas_dd, e)
             return None, []
         if data:
